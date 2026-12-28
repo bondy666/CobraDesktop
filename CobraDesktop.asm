@@ -2,17 +2,18 @@ option casemap:none
 
 EXTERN GetModuleHandleW:PROC, GetTickCount64:PROC, GetLastError:PROC, ExitProcess:PROC
 EXTERN RegisterClassExW:PROC, CreateWindowExW:PROC, DefWindowProcW:PROC
-EXTERN SetLayeredWindowAttributes:PROC, ShowWindow:PROC, DestroyWindow:PROC
-EXTERN GetMessageW:PROC, TranslateMessage:PROC, DispatchMessageW:PROC
+EXTERN UpdateLayeredWindow:PROC, SetWindowDisplayAffinity:PROC, ShowWindow:PROC, DestroyWindow:PROC
+EXTERN SetWindowLongPtrW:PROC
+EXTERN GetMessageW:PROC, PeekMessageW:PROC, TranslateMessage:PROC, DispatchMessageW:PROC
 EXTERN SetTimer:PROC, KillTimer:PROC, PostQuitMessage:PROC, GetAsyncKeyState:PROC
 EXTERN RegisterHotKey:PROC, UnregisterHotKey:PROC, SetWindowTextW:PROC
-EXTERN GetSystemMetrics:PROC, SetProcessDPIAware:PROC, SetWindowPos:PROC
-EXTERN GetDC:PROC, ReleaseDC:PROC, BeginPaint:PROC, EndPaint:PROC, InvalidateRect:PROC
+EXTERN GetSystemMetrics:PROC, SetProcessDPIAware:PROC
+EXTERN GetDC:PROC, ReleaseDC:PROC, BeginPaint:PROC, EndPaint:PROC
 EXTERN FillRect:PROC, MessageBoxW:PROC, wsprintfW:PROC
-EXTERN CreateCompatibleDC:PROC, CreateCompatibleBitmap:PROC, CreatePen:PROC
+EXTERN CreateCompatibleDC:PROC, CreateDIBSection:PROC, CreatePen:PROC, GdiFlush:PROC
 EXTERN SelectObject:PROC, GetStockObject:PROC, DeleteObject:PROC, DeleteDC:PROC
 EXTERN Polygon:PROC, SetDCBrushColor:PROC, BitBlt:PROC
-PUBLIC main
+PUBLIC main, composePixels
 
 SHIP_WIDTH EQU 360
 SHIP_HEIGHT EQU 300
@@ -28,6 +29,7 @@ FaceDef ENDS
 .const
 className WORD 'C','o','b','r','a','D','e','s','k','t','o','p',0
 windowTitle WORD 'C','o','b','r','a','D','e','s','k','t','o','p',0
+affinityTitle WORD 'D','i','s','p','l','a','y',' ','a','f','f','i','n','i','t','y',0
 wireTitle WORD 'C','o','b','r','a','D','e','s','k','t','o','p',' ','-',' ','w','i','r','e','f','r','a','m','e',0
 solidTitle WORD 'C','o','b','r','a','D','e','s','k','t','o','p',' ','-',' ','s','o','l','i','d',0
 errorFormat WORD 'A','n','i','m','a','t','i','o','n',' ','f','a','i','l','e','d'
@@ -94,10 +96,16 @@ FACE_COUNT EQU ($ - faces) / SIZEOF FaceDef
 decals FaceDef <4, 5, <12,13,14,15>, 0>
        FaceDef <4, 6, <16,17,18,19>, 0>
        FaceDef <4, 6, <20,21,22,23>, 0>
-; Nonblack flat colours keep solid panels opaque with the black transparency key.
+; Black marks untouched pixels; the solid palette uses nonblack colours.
 palette DWORD 00E8E8E8h, 00603018h, 00D8B858h, 00A07838h
         DWORD 00908070h, 00402008h, 000080FFh
 paintRect DWORD 0, 0, SHIP_WIDTH, SHIP_HEIGHT
+bitmapInfo DWORD 40, SHIP_WIDTH, -SHIP_HEIGHT
+           WORD 1, 32
+           DWORD 0, SHIP_WIDTH * SHIP_HEIGHT * 4, 0, 0, 0, 0
+shipSize DWORD SHIP_WIDTH, SHIP_HEIGHT
+sourcePoint DWORD 0, 0
+alphaBlend BYTE 0, 0, 255, 1        ; AC_SRC_OVER, full opacity, per-pixel alpha.
 
 .data
 ; WNDCLASSEXW is 80 bytes on Windows x64.
@@ -111,6 +119,12 @@ sourceDC QWORD 0
 memoryDC QWORD 0
 bitmap QWORD 0
 oldBitmap QWORD 0
+pixels QWORD 0
+backgroundDC QWORD 0
+backgroundBitmap QWORD 0
+oldBackgroundBitmap QWORD 0
+backgroundPixels QWORD 0
+destinationPoint DWORD 0, 0
 shipPen QWORD 0
 oldPen QWORD 0
 blackBrush QWORD 0
@@ -141,6 +155,7 @@ facePoints DWORD 8 DUP (0)
 messageBuffer BYTE 48 DUP (0)
 paintState BYTE 72 DUP (0)
 errorText WORD 128 DUP (0)
+errorOperation QWORD OFFSET windowTitle
 
 .code
 main PROC FRAME
@@ -158,7 +173,7 @@ main PROC FRAME
 
     ; Layered + transparent + topmost + tool window + no activation.
     ; Only the ship is visible; mouse clicks pass through to the desktop.
-    mov ecx, 080800A8h
+    mov ecx, 080000A8h
     lea rdx, className
     lea r8, wireTitle
     mov r9d, 80000000h               ; WS_POPUP: no border or title bar.
@@ -175,16 +190,25 @@ main PROC FRAME
     test rax, rax
     jz startupFailed
     mov windowHandle, rax
-    mov rcx, rax
-    xor edx, edx                    ; Black is the transparent colour key.
-    mov r8d, 255
-    mov r9d, 1
-    call SetLayeredWindowAttributes
+    ; Establish capture exclusion before replacing DWM's surface with a layered DIB.
+    lea rax, affinityTitle
+    mov errorOperation, rax
+    mov rcx, windowHandle
+    mov edx, 11h
+    call SetWindowDisplayAffinity
     test eax, eax
     jz startupFailed
-
-    ; Draw into one reusable bitmap, then copy the completed frame at paint time.
+    lea rax, windowTitle
+    mov errorOperation, rax
     mov rcx, windowHandle
+    mov edx, -20                    ; GWL_EXSTYLE.
+    mov r8d, 080800A8h
+    call SetWindowLongPtrW
+    test rax, rax
+    jz startupFailed
+
+    ; Two reusable top-down BGRA bitmaps hold the ship mask and desktop background.
+    xor ecx, ecx
     call GetDC
     test rax, rax
     jz startupFailed
@@ -195,9 +219,12 @@ main PROC FRAME
     jz startupFailed
     mov memoryDC, rax
     mov rcx, sourceDC
-    mov edx, SHIP_WIDTH
-    mov r8d, SHIP_HEIGHT
-    call CreateCompatibleBitmap
+    lea rdx, bitmapInfo
+    xor r8d, r8d
+    lea r9, pixels
+    mov QWORD PTR [rsp+20h], 0
+    mov QWORD PTR [rsp+28h], 0
+    call CreateDIBSection
     test rax, rax
     jz startupFailed
     mov bitmap, rax
@@ -207,10 +234,27 @@ main PROC FRAME
     test rax, rax
     jz startupFailed
     mov oldBitmap, rax
-    mov rcx, windowHandle
-    mov rdx, sourceDC
-    call ReleaseDC
-    mov sourceDC, 0
+    mov rcx, sourceDC
+    call CreateCompatibleDC
+    test rax, rax
+    jz startupFailed
+    mov backgroundDC, rax
+    mov rcx, sourceDC
+    lea rdx, bitmapInfo
+    xor r8d, r8d
+    lea r9, backgroundPixels
+    mov QWORD PTR [rsp+20h], 0
+    mov QWORD PTR [rsp+28h], 0
+    call CreateDIBSection
+    test rax, rax
+    jz startupFailed
+    mov backgroundBitmap, rax
+    mov rdx, rax
+    mov rcx, backgroundDC
+    call SelectObject
+    test rax, rax
+    jz startupFailed
+    mov oldBackgroundBitmap, rax
     xor ecx, ecx
     mov edx, 1
     mov r8d, 00FFFFFFh              ; Thin white lines like the monochrome original.
@@ -297,9 +341,16 @@ fatalError PROC FRAME
     mov r8d, eax
     call wsprintfW
     call cleanup
+    ; DestroyWindow posts WM_QUIT, which would otherwise dismiss the error dialog.
+    lea rcx, messageBuffer
+    xor edx, edx
+    mov r8d, 12h
+    mov r9d, 12h
+    mov QWORD PTR [rsp+20h], 1
+    call PeekMessageW
     xor ecx, ecx
     lea rdx, errorText
-    lea r8, windowTitle
+    mov r8, errorOperation
     mov r9d, 10h                    ; MB_ICONERROR.
     call MessageBoxW
     mov ecx, 1
@@ -435,34 +486,105 @@ projectVertex:
     mov r8, blackBrush
     call FillRect
     call drawMesh
-
-    ; Move the small transparent window along a smooth path across all monitors.
-    movsd xmm0, flightX
-    mulsd xmm0, orbitX
-    addsd xmm0, orbitX
-    cvtsd2si r8d, xmm0
-    add r8d, originX
-    movsd xmm0, flightY
-    mulsd xmm0, orbitY
-    addsd xmm0, orbitY
-    cvtsd2si r9d, xmm0
-    add r9d, originY
-    mov rcx, windowHandle
-    mov rdx, -1                     ; HWND_TOPMOST.
-    mov QWORD PTR [rsp+20h], 0
-    mov QWORD PTR [rsp+28h], 0
-    mov QWORD PTR [rsp+30h], 11h     ; SWP_NOSIZE | SWP_NOACTIVATE.
-    call SetWindowPos
-    mov rcx, windowHandle
-    xor edx, edx
-    xor r8d, r8d
-    call InvalidateRect
+    call presentFrame
     add rsp, 40h
     pop rdi
     pop rsi
     pop rbx
     ret
 drawFrame ENDP
+
+presentFrame PROC FRAME
+    sub rsp, 58h
+    .allocstack 58h
+    .endprolog
+    ; Sample at the new position, not at the previous frame's window coordinates.
+    movsd xmm0, flightX
+    mulsd xmm0, orbitX
+    addsd xmm0, orbitX
+    cvtsd2si eax, xmm0
+    add eax, originX
+    mov DWORD PTR destinationPoint, eax
+    movsd xmm0, flightY
+    mulsd xmm0, orbitY
+    addsd xmm0, orbitY
+    cvtsd2si eax, xmm0
+    add eax, originY
+    mov DWORD PTR destinationPoint+4, eax
+    cmp solidMode, 0
+    jne backgroundReady
+    mov rcx, backgroundDC
+    xor edx, edx
+    xor r8d, r8d
+    mov r9d, SHIP_WIDTH
+    mov QWORD PTR [rsp+20h], SHIP_HEIGHT
+    mov rax, sourceDC
+    mov QWORD PTR [rsp+28h], rax
+    movsxd rax, DWORD PTR destinationPoint
+    mov QWORD PTR [rsp+30h], rax
+    movsxd rax, DWORD PTR destinationPoint+4
+    mov QWORD PTR [rsp+38h], rax
+    mov QWORD PTR [rsp+40h], 40CC0020h ; SRCCOPY | CAPTUREBLT, including other overlays.
+    call BitBlt
+    test eax, eax
+    jz presentFailed
+backgroundReady:
+    ; Finish batched GDI writes before accessing DIB pixels from the CPU.
+    call GdiFlush
+    test eax, eax
+    jz presentFailed
+    mov rcx, pixels
+    mov rdx, backgroundPixels
+    mov r8d, SHIP_WIDTH * SHIP_HEIGHT
+    mov r9d, solidMode
+    call composePixels
+    mov rcx, windowHandle
+    mov rdx, sourceDC
+    lea r8, destinationPoint
+    lea r9, shipSize
+    mov rax, memoryDC
+    mov QWORD PTR [rsp+20h], rax
+    lea rax, sourcePoint
+    mov QWORD PTR [rsp+28h], rax
+    mov QWORD PTR [rsp+30h], 0
+    lea rax, alphaBlend
+    mov QWORD PTR [rsp+38h], rax
+    mov QWORD PTR [rsp+40h], 2       ; ULW_ALPHA: black lines remain fully opaque.
+    call UpdateLayeredWindow
+    test eax, eax
+    jnz framePresented
+presentFailed:
+    call fatalError
+framePresented:
+    add rsp, 58h
+    ret
+presentFrame ENDP
+
+; RCX = mask/output BGRA pixels, RDX = background BGRA, R8D = count, R9D = mode.
+; Only line pixels invert the desktop; untouched pixels stay alpha-zero.
+composePixels PROC
+    test r8d, r8d
+    jz pixelsDone
+composeNextPixel:
+    mov eax, DWORD PTR [rcx]
+    and eax, 00FFFFFFh
+    jz storePixel
+    test r9d, r9d
+    jnz opaquePixel
+    mov eax, DWORD PTR [rdx]
+    not eax
+    and eax, 00FFFFFFh
+opaquePixel:
+    or eax, 0FF000000h
+storePixel:
+    mov DWORD PTR [rcx], eax
+    add rcx, 4
+    add rdx, 4
+    dec r8d
+    jnz composeNextPixel
+pixelsDone:
+    ret
+composePixels ENDP
 
 drawMesh PROC FRAME
     push rbx
@@ -689,8 +811,6 @@ closeWindow:
 paintWindow:
     lea rdx, paintState
     call BeginPaint
-    mov rcx, rax
-    call copyFrame
     mov rcx, rbx
     lea rdx, paintState
     call EndPaint
@@ -733,12 +853,6 @@ cleanup PROC FRAME
     mov rcx, windowHandle
     test rcx, rcx
     jz releaseObjects
-    mov rdx, sourceDC
-    test rdx, rdx
-    jz destroyOverlay
-    call ReleaseDC
-destroyOverlay:
-    mov rcx, windowHandle
     call DestroyWindow
 releaseObjects:
     mov rdx, oldBrush
@@ -771,8 +885,30 @@ releaseBitmap:
 releaseMemoryDC:
     mov rcx, memoryDC
     test rcx, rcx
-    jz cleanupDone
+    jz restoreBackgroundBitmap
     call DeleteDC
+restoreBackgroundBitmap:
+    mov rdx, oldBackgroundBitmap
+    test rdx, rdx
+    jz releaseBackgroundBitmap
+    mov rcx, backgroundDC
+    call SelectObject
+releaseBackgroundBitmap:
+    mov rcx, backgroundBitmap
+    test rcx, rcx
+    jz releaseBackgroundDC
+    call DeleteObject
+releaseBackgroundDC:
+    mov rcx, backgroundDC
+    test rcx, rcx
+    jz releaseDesktopDC
+    call DeleteDC
+releaseDesktopDC:
+    mov rdx, sourceDC
+    test rdx, rdx
+    jz cleanupDone
+    xor ecx, ecx
+    call ReleaseDC
 cleanupDone:
     add rsp, 28h
     ret

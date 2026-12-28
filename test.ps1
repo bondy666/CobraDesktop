@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-& (Join-Path $PSScriptRoot 'build.ps1') -Debug:$Debug
+& (Join-Path $PSScriptRoot 'build.ps1') -Debug:$Debug -TestLibrary
 
 if (-not ('CobraWindowTest' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -45,6 +45,51 @@ public static class CobraWindowTest
     private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetGuiResources(IntPtr process, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryW(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr library, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FreeLibrary(IntPtr library);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void ComposePixels(
+        [In, Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] uint[] pixels,
+        [In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] uint[] background,
+        uint count, uint solid);
+
+    public static void CheckCompositing(string path)
+    {
+        IntPtr library = LoadLibraryW(path);
+        if (library == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr address = GetProcAddress(library, "composePixels");
+            if (address == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var compose = (ComposePixels)Marshal.GetDelegateForFunctionPointer(address, typeof(ComposePixels));
+            uint[] mask = { 0xFF000000, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF };
+            uint[] background = { 0xFFFFFF, 0xFFFFFF, 0, 0x88123456, 0xFF00FF, 0xFEFEFE };
+            uint[] expected = { 0, 0xFF000000, 0xFFFFFFFF, 0xFFEDCBA9, 0xFF00FF00, 0xFF010101 };
+            compose(mask, background, (uint)mask.Length, 0);
+            for (int i = 0; i < mask.Length; i++)
+                if (mask[i] != expected[i])
+                    throw new InvalidOperationException("Incorrect wireframe pixel " + i + ": " + mask[i].ToString("X8"));
+            uint[] solid = { 0, 0x123456, 0xFFFFFF };
+            uint[] solidBackground = { 0xFFFFFF, 0, 0x123456 };
+            compose(solid, solidBackground, (uint)solid.Length, 1);
+            if (solid[0] != 0 || solid[1] != 0xFF123456 || solid[2] != 0xFFFFFFFF)
+                throw new InvalidOperationException("Solid colours or transparency were changed.");
+            uint[] untouched = { 0x12345678 };
+            compose(untouched, new uint[] { 0 }, 0, 0);
+            if (untouched[0] != 0x12345678)
+                throw new InvalidOperationException("Zero-length composition changed a pixel.");
+        }
+        finally {
+            if (!FreeLibrary(library)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
 
     public static IntPtr Find(int process)
     {
@@ -98,6 +143,15 @@ public static class CobraWindowTest
         return count;
     }
 
+    public static void CheckCaptureExclusion(IntPtr window)
+    {
+        uint affinity;
+        if (!GetWindowDisplayAffinity(window, out affinity))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (affinity != 0x11)
+            throw new InvalidOperationException("The overlay could sample its own rendered lines.");
+    }
+
     public static string Title(IntPtr window)
     {
         var title = new StringBuilder(128);
@@ -123,6 +177,9 @@ public static class CobraWindowTest
 }
 '@
 }
+
+[CobraWindowTest]::CheckCompositing((Join-Path $PSScriptRoot 'build\CobraDesktop.RenderingTests.dll'))
+Write-Host 'PASS: native pixel inversion on white, black and coloured backgrounds; solid colours and transparency unchanged.'
 
 $process = New-Object System.Diagnostics.Process
 $started = $false
@@ -154,6 +211,7 @@ try {
         throw "Unexpected overlay dimensions: $($first.Right - $first.Left) x $($first.Bottom - $first.Top)."
     }
     Write-Host 'PASS: transparent, click-through, topmost, nonactivating tool window.'
+    [CobraWindowTest]::CheckCaptureExclusion($window)
     $before = [CobraWindowTest]::GraphicsObjects($process.Handle)
     if ([CobraWindowTest]::Title($window) -cne 'CobraDesktop - wireframe') {
         throw 'The overlay must start in wireframe mode.'
@@ -165,9 +223,10 @@ try {
         if ([CobraWindowTest]::Title($window) -cne $expectedTitle) {
             throw "Incorrect mode after toggle $toggle."
         }
+        [CobraWindowTest]::CheckCaptureExclusion($window)
         Start-Sleep -Milliseconds 100
     }
-    Write-Host 'PASS: wireframe default and repeatable solid/wireframe hotkey handling.'
+    Write-Host 'PASS: wireframe default, repeatable mode switching and capture exclusion in both modes.'
     Start-Sleep -Milliseconds 1200
     [CobraWindowTest]::CheckResponsive($window)
     $last = [CobraWindowTest]::Bounds($window)

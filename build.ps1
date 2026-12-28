@@ -1,5 +1,6 @@
 param(
-    [switch]$Debug
+    [switch]$Debug,
+    [switch]$TestLibrary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,10 @@ if ($Debug) {
 
 # The environment initializer and both build tools share one cmd.exe process.
 $command = 'call "{0}" >nul && ml64 /nologo /c {4} /Fo"{1}" "{2}" && link /nologo /machine:x64 /subsystem:windows /entry:main /nodefaultlib {5} /out:"{3}" "{1}" kernel32.lib user32.lib gdi32.lib' -f $vcvars, $object, $source, $executable, $assemblerFlags, $linkerFlags
+if ($TestLibrary) {
+    $library = Join-Path $build 'CobraDesktop.RenderingTests.dll'
+    $command += ' && link /nologo /machine:x64 /dll /noentry /nodefaultlib /export:composePixels /out:"{0}" "{1}" kernel32.lib user32.lib gdi32.lib' -f $library, $object
+}
 & $env:ComSpec /d /c $command
 if ($LASTEXITCODE -ne 0) {
     throw "Native build failed with exit code $LASTEXITCODE."
